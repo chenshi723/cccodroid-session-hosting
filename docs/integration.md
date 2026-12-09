@@ -1,28 +1,45 @@
-# 兼容版 cccodroid 集成与协议边界
+# cccodroid 宿主接入、构建与验证
 
-仓库中的网关适配器与面板是现有会话托管功能的源码快照，**不是**可直接应用到官方 cccodroid 的补丁。移植时必须同时实现宿主侧的生命周期与权限检查，不能只把面板挂到网页上，也不能把原生网关暴露到公网。
+中转可独立运行。本仓库提供会话托管的四个网关模块、两个面板资源和宿主补丁；不是整套 cccodroid 或可注入已安装应用的二进制补丁。
 
-## 三个角色
+## 在固定的宿主源代码中安装
 
-- **主机**运行原会话并选择可共享的 SID。`HostingEngine` 从主机适配器取得有限的历史、增量、状态和许可卡；所有真实操作都在主机发生。
-- **控制端**通过同源网关请求已配对的主机。浏览器面板不直接发中转请求，不能依赖浏览器 CORS 放行或共享明文凭据。
-- **中转**认证房间的两类传输凭据，并转发密文。在 `/cc-host/v1` 提供健康检查、注册及撤销、主机轮询和回复、控制端请求。它不是终端、文件、HTTP 代理或模型服务。
+补丁以 [cccodroid v0.8.2](https://github.com/greyoak111/cccodroid/tree/563ec639d7b6fed8b2591ce2c56abb7bf2bbab37)（`563ec639d7b6fed8b2591ce2c56abb7bf2bbab37`）为基线。准备 Git、POSIX shell、Node.js 22+ 和两个相邻的源码目录。下面在一个空的父目录运行；`$PWD` 应是绝对路径。
 
-主机和控制端通过配对共享房间密钥，信封使用 AES-256-GCM，认证数据绑定房间、请求编号和方向。生产模式只接受无路径、用户信息、查询和片段的 HTTPS origin，不跟随重定向；测试引擎才显式接受回环 HTTP。中转不接收配对码或会话密钥，但 TLS 终点仍是传输凭据的信任边界。
+```sh
+git clone --branch docs/session-hosting-complete https://github.com/chenshi723/cccodroid-session-hosting.git hosting
+git clone --branch v0.8.2 --depth 1 https://github.com/greyoak111/cccodroid.git cccodroid-host
+sh hosting/scripts/apply-to-cccodroid.sh --check "$PWD/cccodroid-host"
+sh hosting/scripts/apply-to-cccodroid.sh "$PWD/cccodroid-host"
+git -C cccodroid-host status --short
+```
 
-## 网关接入条件
+脚本会检查基线提交、干净工作区、模块是否已存在及补丁是否可应用。用新的临时源码副本，不在应用私有运行目录或既有 APK 解包目录使用。已安装应用的资源由清单校验、自愈；直接改安装树不是可持续的接入方式。
 
-- `index.mjs` 必须挂在宿主现有 Host/Origin 和本机认证之后，`/api/hosting/*` 不是公共端口。保留无缓存响应；不要把状态和配对接口交给公网反代。Android 原生壳对已验签的状态请求有单独的托管保活逻辑，本仓库不带原生壳。
-- 网关拿到主端口后再读取和恢复托管；回收恢复须先确认文件状态、恢复队列，再重放回收通知。`TRASH_HOOKS` 中的托管撤销是同步的；持久化失败要保留事务供重试，不能在同号副本仍有歧义时丢掉撤销依据。恢复同号会话不能自动恢复旧授权。
-- `adapter.mjs` 依赖宿主的会话索引、历史页、运行、队列、书签和鉴权后的提交点。把 `hostingCheck` 传到这些提交点，在读请求体、计算历史范围等异步步骤后，于真正写入或执行前再次确认授权。测试里用内存适配器代替这些宿主模块；它不是一个可以转发任意操作的模板。
-- 主机的 `list/session/watch` 只返回当前可共享的会话；写操作还核对当前主机世代与会话授权。发文字、停本轮和回复单次许可都有明确作用域。支持消息操作的宿主还会核对历史修订和消息归属。主机先持久化请求编号再执行，回执不明时刷新状态确认，不自动换新编号重发。
+## 代码怎么连起来
 
-## 面板接入条件
+| 文件 | 接入点 |
+| --- | --- |
+| `gateway/server.mjs`、`gw/hosting/index.mjs` | `routeHosting` 放在已有的 Host/Origin/本机鉴权之后，在普通 `/api/status` 路由前尝试匹配；只有主端口取得、回收站和队列恢复后启动托管。原生壳的 `busy` 托管租约只投影到已验证 `req.ccBodySha` 的请求，不伪造任务或改变普通界面状态。 |
+| `gw/queue.mjs`、`gw/run.mjs`、`gw/bookmarks.mjs` | 内部请求可带 `hostingCheck` 回调，在读取正文、定位书签等异步操作完成后，入队、批准或写书签前重新确认授权。普通 HTTP 请求不能设置该回调。 |
+| `gw/sessionops.mjs`、`gw/transcript.mjs` | 沿用回收站的同步 `TRASH_HOOKS`，失败则保留可重试凭据；同号活副本不能绕过待完成的撤销。历史读取支持固定尾边界、严格字节位置、只读投影和扫描预算，避免旧页误跳回最新或夹带实时轮。 |
+| `web/hosting/`、`web/index.html`、`web/layout.js`、`web/app/` | 托管面板从顶栏/侧栏进入，配置使用同源 API。通过 `window.__cc.chatSource` 复用原聊天界面，远端快照、草稿、命令、缓存和本机操作各自隔离；布局注册负责侧边面板、窄屏覆盖和返回键。 |
+| `scripts/build.sh` | 将嵌套 `gw/hosting/*.mjs` 和面板纳入资源复制、内容 `TAG` 及 `FILES`。只修改打包时的拷贝和取哈希输入，不改原生壳、不更改 APK 签名身份。 |
 
-- 在已集成的网关中，同源加载 `panel.css` 和 `panel.js`。面板依赖宿主的工具/侧栏入口和 `window.__cc.chatSource` 生命周期，并使用宿主布局注册。官方 cccodroid 不保证暴露这些接口。
-- 远端快照只用作远端会话渲染。保留本机与远程数据来源的区分：禁止将远程会话路径用于本机文件加载、终端、预览、安装或系统级动作。切换设备或会话时要取消旧请求，防止迟到回复写入新视图。
-- 控制端应清楚标示主机不在线、授权失效、请求结果不明或摘要截短的情况；不可把仅删除本机配对记录显示成中转已确认吊销。
+不要为了移植替换宿主的全局鉴权、工作区信任、模型凭据、工具授权策略或上游运行还原逻辑。对新的 cccodroid 版本，先对照路由和生命周期、队列/授权提交点、历史读侧和前端入口，再用下面的检查逐项验证；不要强行应用旧补丁。
 
-## 如何验证
+## 构建 APK
 
-先跑仓库根目录的测试。回环联测用真实的 Python 中转和两个相同的 Node 引擎，模拟的只是会话生成与执行端。移植完整 Android 宿主时，还应另验两台设备的配对与撤销、暂停/重启、会话回收和来源隔离，不能把回环测试当成已通过实机验收。
+在打好补丁的 `cccodroid-host` 源码目录按 [v0.8.2 原版构建说明](https://github.com/greyoak111/cccodroid/blob/563ec639d7b6fed8b2591ce2c56abb7bf2bbab37/README.zh-CN.md#构建) 准备 Android SDK/NDK、Java、Node 和对应的工具包锁；本地构建入口仍是 `sh scripts/build.sh`。`SRC` 必须指向已打补丁的 `gateway/`（默认即为该目录）。启用上游签名流程，使用自己有权使用的签名材料；不要把私钥、keystore 或口令放进源码、命令历史或示例配置。只做实验时用独立测试设备和测试签名。
+
+脚本重建 `android/assets/app/`，生成 APK 在 `dist/`；核对 `apksigner verify --verbose` 和 `assets/app/FILES`，确认六个模块实在包内并已列入单空格分隔的 SHA-256 清单。不要把临时测试文件混进 `assets/app/`，也不要在算完清单后继续改包内资源。不能使用不同签名直接覆盖现有应用，不要为清掉签名冲突而先卸载有数据的应用。安装、真实网络和 Android 后台保活由双机验收另行检查。
+
+## 验证
+
+1. 先跑 [仓库根目录的独立测试](../README.md#本地验证)，验证信封、收发、幂等、撤销和回环中转。
+2. 在打好补丁的宿主源码根目录运行 `node scripts/test.mjs access.test.mjs transcript.test.mjs bookmarks.test.mjs trash-notify-retry.test.mjs`。一定要经宿主测试启动器建隔离 HOME；不要把运行中设备的配置注入测试。若 Android 的临时目录存在路径别名，先把 `TMPDIR` 设为 `realpath` 得到的真实路径。
+3. 在两个源码目录的父目录运行 `node hosting/tests/host-adapter-smoke.mjs "$PWD/cccodroid-host"`。合成会话验证实际宿主适配、历史边界、队列/批准在授权失效时不得提交、主机敏感卡不能从控制端批准，不会联网或运行模型。
+4. 可选浏览器检查：在独立 npm 目录安装 `playwright-core`，将 `HOSTING_BROWSER_MODULES` 设为该目录的绝对路径，`HOSTING_CHROMIUM` 设为现有 Chromium 程序路径，再运行 `node hosting/tests/host-browser-smoke.mjs "$PWD/cccodroid-host"`。Android 上若 Playwright 不识别缓存位置，设置 `PLAYWRIGHT_BROWSERS_PATH` 为已有可写的私有临时目录。本测试加载实际面板与聊天源代码，使用合成 API，验证切入远程会话、渲染、发送和返回本机。
+5. 通过[操作手册](usage.md#5-双机验收和排障)检查两台设备。优先观察未分享会话不可见、停止仅限本会话、权限卡截短不能批准、回收不保留授权以及旧配对码吊销。回环和浏览器检查都不等同于双安卓设备、锁屏或真实 WebView 已验收。
+
+线格式、读写范围和部署边界参见[协议](protocol.md)、[中转部署](relay.md)与[安全说明](../SECURITY.md)。

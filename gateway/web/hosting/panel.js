@@ -61,8 +61,10 @@
 
   const state = { open: false, pageOpen: false, tab: "host", gen: 0, timer: 0, watchdog: 0, writeEpoch: 0, ctrls: new Set(), status: null, remote: null,
     remoteList: null, session: null, pendingOpen: "", online: false, seen: 0, busy: false, fetching: false, native: null, hostUI: null,
-    savedFocus: null, lastError: "", readEpoch: 0, readCtrl: null, revision: "", negotiated: false, confirmed: false };
+    savedFocus: null, lastError: "", readEpoch: 0, readCtrl: null, readWake: 0, revision: "", negotiated: false, confirmed: false };
+  function clearReadWake() { clearTimeout(state.readWake); state.readWake = 0; }
   function cancelRead() {
+    clearReadWake();
     state.readEpoch++; state.readCtrl?.abort(); state.readCtrl = null; state.fetching = false;
   }
   const backgroundCtrls = new Set();
@@ -534,14 +536,32 @@
   }
   async function nativeCommand(op, args, requestId) {
     if (!state.online || !state.confirmed || Date.now() - state.seen >= 12000) throw new Error("请先等主机状态同步成功");
-    const source = state.native, g = state.gen; state.writeEpoch++;
+    const source = state.native, g = state.gen, reading = state.readEpoch, write = ++state.writeEpoch;
+    clearReadWake();
     try {
       const result = await rpc(op, args, requestId ? { id: requestId } : {});
       if (op === "message" && current(g) && state.native === source) { state.revision = ""; state.confirmed = false; state.resuming = false; updateControls(); }
       return result;
     }
     catch (e) { if (current(g)) { state.negotiated = false; state.confirmed = false; state.revision = ""; failConnection(e); } throw e; }
-    finally { if (current(g) && state.native === source) schedule(0); }
+    finally {
+      const here = () => current(g) && state.native === source && write === state.writeEpoch;
+      if (here()) {
+        const obsolete = () => !document.hidden && state.readCtrl && reading === state.readEpoch;
+        if (obsolete()) {
+          // 先让正常的事件唤醒收掉旧读；确实拖住进度了才换读，不重发写入。
+          // 中转不会取消主机端已经开始的 watch，一个心跳周期内只替换一次，避免挤满两个等待槽。
+          const wait = Math.max(180, (source.nextReadReplace || 0) - performance.now());
+          state.readWake = setTimeout(() => {
+            state.readWake = 0;
+            if (!here() || !obsolete()) return;
+            source.nextReadReplace = performance.now() + 8000;
+            cancelRead(); schedule(0);
+          }, wait);
+        }
+        schedule(0);
+      }
+    }
   }
   function closeRemotePage() {
     if (!state.native) return false;
@@ -654,7 +674,8 @@
     } finally {
       if (current(g) && reading === state.readEpoch) {
         const changedByWrite = epoch !== state.writeEpoch;
-        state.readCtrl = null; state.fetching = false; updateControls(); schedule(changedByWrite ? 0 : undefined);
+        clearReadWake(); state.readCtrl = null; state.fetching = false;
+        updateControls(); schedule(changedByWrite ? 0 : undefined);
       }
     }
   }
@@ -704,22 +725,37 @@
     try {
       const st = await bgApi("status");
       if (epoch !== backgroundEpoch) return;
+      if (!sideReadable()) { sideInvalid = true; return; }
       sideRemotes = arr(st.remotes); sideStatusAt = Date.now();
       const live = new Set(sideRemotes.map((r) => r.id));
-      for (const k of [...remoteIndex.keys()]) if (!live.has(k)) remoteIndex.delete(k);
-      for (const r of sideRemotes) {
-        if (!sideReadable()) { sideInvalid = true; break; }
+      for (const k of remoteIndex.keys()) if (!live.has(k)) remoteIndex.delete(k);
+      const pending = sideRemotes.filter((r) => {
         const prev = remoteIndex.get(r.id);
-        if (prev && !force && Date.now() - prev.at < 30000) { prev.remote = r; continue; }
-        try {
-          const data = (await bgApi("rpc", { remoteId: r.id, id: id(), op: "list" }, 26000)).result || {};
-          if (epoch !== backgroundEpoch) return;
-          remoteIndex.set(r.id, { remote: r, sessions: arr(data.sessions), boot: data.boot, sync: data.sync, info: data.info, history: data.history, at: Date.now(), error: "" });
-        } catch (e) {
-          if (epoch !== backgroundEpoch || e.name === "AbortError") return;
-          remoteIndex.set(r.id, { remote: r, sessions: prev?.sessions || [], boot: prev?.boot, at: Date.now(), error: brief(e.message, 120) });
+        if (!prev || force || Date.now() - prev.at >= 30000) return true;
+        prev.remote = r; return false;
+      });
+      paintSidebar();
+      let next = 0;
+      const valid = () => epoch === backgroundEpoch && sideReadable();
+      const read = async () => {
+        while (valid() && next < pending.length) {
+          const r = pending[next++], prev = remoteIndex.get(r.id);
+          try {
+            const { result: data } = await bgApi("rpc", { remoteId: r.id, id: id(), op: "list" }, 26000);
+            if (!valid()) return;
+            if (!Array.isArray(data?.sessions)) throw new Error("主机列表回复无效");
+            remoteIndex.set(r.id, { remote: r, sessions: data.sessions, boot: data.boot, sync: data.sync, info: data.info, history: data.history, at: Date.now(), error: "" });
+          } catch (e) {
+            if (!valid()) return;
+            const error = e.name === "AbortError" ? "读取主机列表超时" : brief(e.message, 120);
+            remoteIndex.set(r.id, { ...prev, remote: r, sessions: prev?.sessions || [], at: Date.now(), error });
+          }
+          paintSidebar();
         }
-      }
+      };
+      // 仍只读同一批设备；并发有上限，先把已经读到的列表画出来，不等最慢的主机。
+      await Promise.all(Array.from({ length: Math.min(3, pending.length) }, read));
+      if (epoch === backgroundEpoch && !sideReadable()) sideInvalid = true;
     } catch {} finally {
       if (epoch === backgroundEpoch) {
         sideBusy = false; paintSidebar();
@@ -740,8 +776,10 @@
       });
       if (fold) return;
       if (!count) {
+        const reading = sideBusy && sideRemotes.some((r) => !remoteIndex.has(r.id));
         const down = sideRemotes.some((r) => remoteIndex.get(r.id)?.error);
-        row("empty", "div", [down], (n) => { n.className = "cch-rs-empty"; n.textContent = down ? "主机暂不可达，稍后自动重试" : "主机还没有托管会话"; });
+        const text = reading ? "正在读取主机列表…" : down ? "主机暂不可达，稍后自动重试" : "主机还没有托管会话";
+        row("empty", "div", [text], (n) => { n.className = "cch-rs-empty"; n.textContent = text; });
       }
       for (const r of sideRemotes) {
         const entry = remoteIndex.get(r.id); if (!entry) continue;

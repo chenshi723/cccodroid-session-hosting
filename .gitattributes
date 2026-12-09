@@ -1,0 +1,2 @@
+# Blank unified-patch context lines carry a required leading space.
+/integration/*.patch whitespace=-blank-at-eol

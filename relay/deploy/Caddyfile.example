@@ -1,0 +1,15 @@
+# Use an HTTPS hostname you control, not this reserved example.
+# If adding to an existing site, insert this handle before its fallback routes.
+# Do not enable public request/response logs for the relay paths.
+relay.example.invalid {
+    handle /cc-host/v1/* {
+        reverse_proxy 127.0.0.1:7865 {
+            transport http {
+                read_timeout 35s
+            }
+        }
+    }
+    handle {
+        respond "Not found" 404
+    }
+}

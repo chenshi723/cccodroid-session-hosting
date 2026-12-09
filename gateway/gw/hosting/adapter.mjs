@@ -324,16 +324,19 @@ function cachedInfo(sid, r, cache) {
   cache.info = { signature, value: { ...value, sampledAt: now } };
   return cache.info.value;
 }
+function permissionProjection(raw, runId) {
+  const p = permView(raw), input = safeInput(p.input), localOnly = !!p.guard;
+  return { id: p.id, runId, tool: text(p.tool, 120), input, reason: text(p.reason || p.description, 2000),
+    cut: localOnly || !!p.inputCut || JSON.stringify(raw.input) !== JSON.stringify(input), at: p.at,
+    ...(localOnly ? { localOnly: true } : {}) };
+}
+
 function cachedMeta(sid, r, cache) {
   const queue = queueView(sid), interrupted = INTERRUPTED.some((q) => q.sessionId === sid), phase = runPhase(r);
   const refs = r?.perms ? [...r.perms.values()].slice(0, 12) : [], ids = refs.map(identity), old = cache.meta;
   const key = JSON.stringify([r?.id, hostRequestId(r?.cid), !!r?.idle, r?.startedAt, r?.permMode, r?.bgList || [], phase, queue, interrupted]);
   if (old && old.key === key && ids.length === old.ids.length && ids.every((v, i) => v === old.ids[i])) return old.value;
-  const perms = refs.map((v) => {
-    const p = permView(v), input = safeInput(p.input);
-    return { id: p.id, runId: r.id, tool: text(p.tool, 120), input, reason: text(p.reason || p.description, 2000),
-      cut: !!p.inputCut || JSON.stringify(p.input) !== JSON.stringify(input), at: p.at };
-  });
+  const perms = refs.map(v => permissionProjection(v, r.id));
   const value = { run: r ? { id: r.id, ...requestRef(r.cid), idle: !!r.idle, startedAt: r.startedAt, permissionMode: r.permMode,
     tasks: safeInput(r.bgList || []), phase } : null, perms, queue, interrupted };
   cache.meta = { key, ids, value }; return value;
@@ -522,11 +525,7 @@ export const adapter = {
     const range = bounds.after ? { from: p.from, to: p.next, size: p.size, exclude }
       : { from: p.cursor, to: bounds.before ? args.before : p.size, size: p.size, exclude };
     if (bounds.page) return { id: sid, cursor: range.from, items: bounded(p.items), live: [], run: null, perms: [], queue: [], interrupted: false, range };
-    const perms = r?.perms ? [...r.perms.values()].slice(0, 12).map((v) => {
-      const p = permView(v), input = safeInput(p.input), raw = JSON.stringify(p.input), shown = JSON.stringify(input);
-      return { id: p.id, runId: r.id, tool: text(p.tool, 120), input, reason: text(p.reason || p.description, 2000),
-        cut: !!p.inputCut || raw !== shown, at: p.at };
-    }) : [];
+    const perms = r?.perms ? [...r.perms.values()].slice(0, 12).map(v => permissionProjection(v, r.id)) : [];
     const cache = infoCache(sid); cache.contextTokens = p.contextTokens;
     const info = cachedInfo(sid, r, cache);
     return { id: sid, cursor: p.cursor, items: bounded(p.items), live: liveItems(r),
@@ -614,8 +613,9 @@ export const adapter = {
     const r = RUNS.get(args.runId);
     if (!r || r.sessionId !== sid || !r.perms?.has(args.id)) throw new Error("该授权已过期或已在另一台设备回答");
     if (!["allow", "deny"].includes(args.behavior)) throw new Error("无效的授权回答");
-    const pending = permView(r.perms.get(args.id));
-    if (args.behavior === "allow" && (pending.inputCut || JSON.stringify(safeInput(pending.input)) !== JSON.stringify(pending.input)))
+    const pending = permissionProjection(r.perms.get(args.id), r.id);
+    if (args.behavior === "allow" && pending.localOnly) throw new Error("这是主机敏感操作确认，请在主机查看并处理");
+    if (args.behavior === "allow" && pending.cut)
       throw new Error("该请求内容过长或包含文件数据，远端未显示完整，请在主机确认");
     const answers = Object.create(null);
     if (object(args.answers)) for (const [k, v] of Object.entries(args.answers).slice(0, 8)) {
